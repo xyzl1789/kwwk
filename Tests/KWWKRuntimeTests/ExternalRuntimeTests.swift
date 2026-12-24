@@ -3275,6 +3275,7 @@ struct ExternalRuntimeTests {
         elif method == "session/new":
             send({"id": mid, "result": {"sessionId": "s1", "modelId": "gemini-4-neon-high"}})
         elif method == "session/cancel":
+            time.sleep(0.3)
             end_all("cancelled")
         elif method == "session/prompt":
             text = json.dumps(msg["params"]["prompt"])
