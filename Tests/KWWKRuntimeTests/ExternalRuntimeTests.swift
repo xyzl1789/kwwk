@@ -3135,6 +3135,82 @@ struct ExternalRuntimeTests {
         #expect(fm.fileExists(atPath: hooksPath.path))
     }
 
+    /// `agy` keeps the prompt open while a background subagent works, and says
+    /// nothing over ACP until it is done. Its Stop hook tells the two apart:
+    /// `fullyIdle: false` when only background work is left, `true` when that
+    /// has ended and the conversation goes on.
+    @Test("A turn that waits for background work is not a stalled one")
+    func backgroundWorkIsNotAStall() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("agy-background-work-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fakeAgy = try writeExecutableScript(Self.backgroundWorkScript, name: "fake-agy-background", in: tmp)
+        let session = try await AgyDriver(config: AgyDriverConfig(
+            binary: fakeAgy.path,
+            defaultStallTimeoutMs: 1_000,
+            maxStallRecoveries: 0,
+            wireStopHook: true,
+            materializeSkills: false
+        )).openSession(RuntimeSessionConfig(cwd: tmp.path, model: "gemini-4-neon-high"))
+        let text = NIOLockedValueBox("")
+        let consumer = Task {
+            do {
+                for try await event in session.events {
+                    if case .textDelta(let delta) = event { text.withLockedValue { $0 += delta } }
+                }
+            } catch {}
+        }
+
+        try await session.sendPrompt("BACKGROUND_WORK")
+        // Once the background work has ended, silence is a stall again.
+        await #expect(throws: RuntimeError.stalled(timeoutMs: 1_000)) {
+            try await session.sendPrompt("SILENT_AFTER_IT")
+        }
+
+        await session.close()
+        await consumer.value
+        #expect(text.withLockedValue { $0 } == "RESULT")
+    }
+
+    private static let backgroundWorkScript = """
+    #!/usr/bin/env python3
+    import json, os, sys, time, urllib.request
+
+    def send(obj):
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", **obj}) + "\\n")
+        sys.stdout.flush()
+
+    def stop_hook(fully_idle):
+        urllib.request.urlopen(urllib.request.Request(
+            os.environ["KWWK_AGY_STOP_CALLBACK_URL"],
+            data=json.dumps({"fullyIdle": fully_idle, "terminationReason": "NO_TOOL_CALL"}).encode("utf-8"),
+            headers={"Authorization": "Bearer " + os.environ["KWWK_AGY_STOP_CALLBACK_TOKEN"], "Content-Type": "application/json"},
+            method="POST",
+        ), timeout=5).read()
+
+    for line in sys.stdin:
+        msg = json.loads(line)
+        method, mid = msg.get("method"), msg.get("id")
+        if method == "initialize":
+            send({"id": mid, "result": {"protocolVersion": 1}})
+        elif method == "session/new":
+            send({"id": mid, "result": {"sessionId": "s1", "modelId": "gemini-4-neon-high"}})
+        elif method == "session/prompt":
+            text = json.dumps(msg["params"]["prompt"])
+            stop_hook(False)
+            if "BACKGROUND_HANGS" in text:
+                time.sleep(30)
+            if "BACKGROUND_WORK" in text:
+                time.sleep(2.5)
+            stop_hook(True)
+            if "SILENT_AFTER_IT" in text:
+                time.sleep(30)
+            send({"method": "session/update", "params": {"update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "RESULT"}}}})
+            stop_hook(True)
+            send({"id": mid, "result": {"stopReason": "end_turn"}})
+    """
+
     @Test("RuntimeToolBridge normalizes blank optional args, validates schema, and propagates task cancellation")
     func runtimeToolBridgeValidationAndCancellation() async throws {
         let receivedArgs = NIOLockedValueBox<JSONValue?>(nil)
