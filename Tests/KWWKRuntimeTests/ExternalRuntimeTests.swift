@@ -2749,6 +2749,62 @@ struct ExternalRuntimeTests {
         await promptSession.close()
     }
 
+    @Test("agy's token usage keeps its cached and thinking tokens, on finished and cancelled prompts",
+          arguments: ["end_turn", "cancelled"])
+    func agyUsageFieldNames(stopReason: String) async throws {
+        guard let python = Self.pythonPath else { return }
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kwwk-agy-usage-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // The usage object as `agy acp` 1.6.2 sends it.
+        let fakeAgy = try writeExecutableScript("""
+        #!\(python)
+        import json, sys
+
+        for line in sys.stdin:
+            msg = json.loads(line)
+            method, result = msg.get("method"), {}
+            if method == "initialize":
+                result = {"protocolVersion": 1}
+            elif method == "session/new":
+                result = {"sessionId": "agy-usage-1"}
+            elif method == "session/prompt":
+                result = {"stopReason": "\(stopReason)", "usage": {
+                    "inputTokens": 2303, "outputTokens": 25, "cachedReadTokens": 15535,
+                    "cachedWriteTokens": 40, "thoughtTokens": 23, "totalTokens": 17903}}
+            if "id" in msg:
+                print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+        """, name: "fake-agy-usage", in: tmp)
+
+        let driver = AgyDriver(config: AgyDriverConfig(
+            binary: fakeAgy.path,
+            wireStopHook: false,
+            materializeSkills: false
+        ))
+        let session = try await driver.openSession(RuntimeSessionConfig(cwd: tmp.path, model: "gemini-4-neon-high"))
+        let turnEnds = NIOLockedValueBox<[RuntimeTurnEndInfo]>([])
+        let unsubscribe = session.subscribe { event in
+            if case .turnEnd(let info) = event { turnEnds.withLockedValue { $0.append(info) } }
+        }
+        defer { unsubscribe() }
+        try await session.sendPrompt("hello")
+        await session.drainEvents()
+        await session.close()
+
+        let ends = turnEnds.withLockedValue { $0 }
+        #expect(ends.count == 1)
+        let usage = try #require(ends.first?.usage)
+        #expect(usage.input == 2303)
+        #expect(usage.cacheRead == 15535)
+        #expect(usage.cacheWrite == 40)
+        // Thinking is part of the output, not on top of it.
+        #expect(usage.output == 25)
+        #expect(usage.reasoning == 23)
+        #expect(usage.totalTokens == 17903)
+    }
+
     @Test("AgyDriver defaults to concurrentPrompt steer: never sends session/cancel, preserves active background tools across rapid steers, and emits one merged turnEnd")
     func agyConcurrentPromptSteerPreservesBackgroundToolsAndNeverSendsCancel() async throws {
         guard let python = Self.pythonPath else { return }
