@@ -189,6 +189,7 @@ public final class ACPRuntimeSession: RuntimeSession {
     private let onCleanup: (@Sendable () async -> Void)?
     private let stopHookGraceSeconds: TimeInterval
     private let stopHookBusyTimeoutSeconds: TimeInterval
+    private let backgroundStallTimeoutMs: Int
 
     private enum StopHookSignal: Sendable {
         case none
@@ -260,6 +261,7 @@ public final class ACPRuntimeSession: RuntimeSession {
         stopHookEnabled: Bool = false,
         stopHookGraceSeconds: TimeInterval = 2.0,
         stopHookBusyTimeoutSeconds: TimeInterval = 180.0,
+        backgroundStallTimeoutMs: Int = 3_600_000,
         onBeforeConnect: (@Sendable (MCPLoopbackServer) async throws -> [String: String])? = nil,
         onCleanup: (@Sendable () async -> Void)? = nil
     ) {
@@ -269,6 +271,7 @@ public final class ACPRuntimeSession: RuntimeSession {
         self.extraRegisteredTools = extraRegisteredTools
         self.stopHookGraceSeconds = max(0, stopHookGraceSeconds)
         self.stopHookBusyTimeoutSeconds = max(0, stopHookBusyTimeoutSeconds)
+        self.backgroundStallTimeoutMs = backgroundStallTimeoutMs
         self.onBeforeConnect = onBeforeConnect
         self.onCleanup = onCleanup
 
@@ -347,6 +350,9 @@ public final class ACPRuntimeSession: RuntimeSession {
 
     /// Record an external Stop-hook notification (used by `AgyDriver`).
     public func markStopHookIdle(_ isIdle: Bool) {
+        // Before the signal changes: the stall limit counts from here, not from
+        // before the background work.
+        state.withLockedValue { $0.client }?.touchActivity()
         state.withLockedValue { state in
             state.stopHookEnabled = true
             state.stopHookIdle = isIdle
@@ -619,6 +625,8 @@ public final class ACPRuntimeSession: RuntimeSession {
             case startFreshLoop
         }
 
+        // Before the Stop-hook signal is reset, which brings back the short limit.
+        client.touchActivity()
         let decision: DispatchDecision = try state.withLockedValue { state in
             if state.closed { throw RuntimeError.sessionClosed }
             if state.activeLoop,
@@ -677,7 +685,6 @@ public final class ACPRuntimeSession: RuntimeSession {
 
         switch decision {
         case .dispatched(let newTurnId, let dispatchBox):
-            client.touchActivity()
             do {
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                     let ready = dispatchBox.withLockedValue { box -> Result<Void, Error>? in
@@ -726,6 +733,9 @@ public final class ACPRuntimeSession: RuntimeSession {
     }
 
     public func abort() async {
+        // As in `markStopHookIdle(_:)`: a turn stopped after a long wait for
+        // background work is cancelled, not stalled.
+        state.withLockedValue { $0.client }?.touchActivity()
         let (client, sessionId) = state.withLockedValue { state -> (ACPClient?, String) in
             state.activeToolCallIDs.removeAll()
             state.completedToolCallIDs.removeAll()
@@ -985,10 +995,10 @@ public final class ACPRuntimeSession: RuntimeSession {
             await eventHub.emit(.turnStart)
             client.touchActivity()
 
-            let turnGate = NIOLockedValueBox<(completed: Bool, stalled: Bool)>((false, false))
+            // `stalledAfterMs` is the limit that ran out, nil without a stall.
+            let turnGate = NIOLockedValueBox<(completed: Bool, stalledAfterMs: Int?)>((false, nil))
             let watchdog = Task { [weak self] in
                 let pollNs: UInt64 = min(50_000_000, UInt64(max(10, stallTimeoutMs / 4)) * 1_000_000)
-                let thresholdSeconds = Double(stallTimeoutMs) / 1000.0
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: pollNs)
                     if Task.isCancelled { break }
@@ -1000,11 +1010,15 @@ public final class ACPRuntimeSession: RuntimeSession {
                         client.touchActivity()
                         continue
                     }
-                    if Date().timeIntervalSince(client.lastActivityDate) >= thresholdSeconds {
+                    // The Stop hook said that only background work is left. Its
+                    // progress is not sent over ACP, so silence is expected.
+                    let waitsForBackgroundWork = self.state.withLockedValue { $0.stopHookSignal == .busy }
+                    let limitMs = waitsForBackgroundWork ? max(stallTimeoutMs, self.backgroundStallTimeoutMs) : stallTimeoutMs
+                    if Date().timeIntervalSince(client.lastActivityDate) >= Double(limitMs) / 1000.0 {
                         let shouldClose = turnGate.withLockedValue { gate -> Bool in
                             guard !gate.completed else { return false }
                             gate.completed = true
-                            gate.stalled = true
+                            gate.stalledAfterMs = limitMs
                             return true
                         }
                         if shouldClose {
@@ -1058,7 +1072,7 @@ public final class ACPRuntimeSession: RuntimeSession {
                     do {
                         result = try await activePromptTask.value
                     } catch {
-                        let wasStalled = turnGate.withLockedValue { $0.stalled }
+                        let wasStalled = turnGate.withLockedValue { $0.stalledAfterMs != nil }
                         if !wasStalled, client.isRunning {
                             let nextConcurrent = state.withLockedValue { state -> InFlightConcurrentPrompt? in
                                 guard !state.closed, !state.concurrentPrompts.isEmpty else { return nil }
@@ -1133,12 +1147,12 @@ public final class ACPRuntimeSession: RuntimeSession {
                     return
                 }
             } catch {
-                let wasStalled = turnGate.withLockedValue { gate -> Bool in
+                let stalledAfterMs = turnGate.withLockedValue { gate -> Int? in
                     gate.completed = true
-                    return gate.stalled
+                    return gate.stalledAfterMs
                 }
 
-                if wasStalled {
+                if let stalledAfterMs {
                     // Let the watchdog's `client.close(graceMs: 300)` finish tearing
                     // down the child cleanly before reading `stderrTail` or respawning.
                     await watchdog.value
@@ -1172,17 +1186,17 @@ public final class ACPRuntimeSession: RuntimeSession {
                     let stderrDetail = stderrTail.map { " (stderr: \($0))" } ?? ""
                     if !hadToolCalls && recoveriesRemaining > 0 && !isClosed {
                         recoveriesRemaining -= 1
-                        await eventHub.emit(.error("ACP stream stalled after \(stallTimeoutMs)ms; reopening session\(stderrDetail)"))
+                        await eventHub.emit(.error("ACP stream stalled after \(stalledAfterMs)ms; reopening session\(stderrDetail)"))
                         try await spawnAndOpenACP(preferResume: true)
                         continue
                     }
                     if hadToolCalls {
-                        await eventHub.emit(.error("ACP stream stalled after \(stallTimeoutMs)ms after tool execution; skipping automatic replay\(stderrDetail)"))
+                        await eventHub.emit(.error("ACP stream stalled after \(stalledAfterMs)ms after tool execution; skipping automatic replay\(stderrDetail)"))
                     } else {
-                        await eventHub.emit(.error("ACP stream stalled after \(stallTimeoutMs)ms\(stderrDetail)"))
+                        await eventHub.emit(.error("ACP stream stalled after \(stalledAfterMs)ms\(stderrDetail)"))
                     }
                     await eventHub.drainEvents()
-                    throw RuntimeError.stalled(timeoutMs: stallTimeoutMs)
+                    throw RuntimeError.stalled(timeoutMs: stalledAfterMs)
                 }
 
                 watchdog.cancel()

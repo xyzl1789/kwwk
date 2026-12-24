@@ -49,6 +49,11 @@ public struct AgyDriverConfig: Sendable {
     /// without a subsequent `fullyIdle: true` callback. Prevents a missed or
     /// dropped follow-up Stop hook from permanently wedging idle eviction.
     public var stopHookBusyTimeoutSeconds: TimeInterval
+    /// Stream inactivity limit (in milliseconds) while the `Stop` hook reports
+    /// `fullyIdle: false`. `agy` then keeps the turn open for its background
+    /// subagents and stays silent until one is done, so `defaultStallTimeoutMs`,
+    /// if shorter, does not apply. It still ends a turn whose subagent hangs.
+    public var backgroundStallTimeoutMs: Int
     /// Pass `--dangerously-skip-permissions` to `agy acp` so headless ACP turns
     /// auto-approve tool permissions without secondary review-guardian calls.
     /// Defaults to `false` as a conservative library default for non-sandbox
@@ -119,6 +124,7 @@ public struct AgyDriverConfig: Sendable {
         permissionHandler: (@Sendable (ACPRequestPermissionParams) async -> ACPPermissionOutcome)? = nil,
         stopHookGraceSeconds: TimeInterval = 2.0,
         stopHookBusyTimeoutSeconds: TimeInterval = 180.0,
+        backgroundStallTimeoutMs: Int = 3_600_000,
         dangerouslySkipPermissions: Bool? = nil,
         logFilePath: String? = nil,
         connectTimeoutMs: Int = 30_000,
@@ -143,6 +149,7 @@ public struct AgyDriverConfig: Sendable {
         self.permissionHandler = permissionHandler
         self.stopHookGraceSeconds = max(0, stopHookGraceSeconds)
         self.stopHookBusyTimeoutSeconds = max(0, stopHookBusyTimeoutSeconds)
+        self.backgroundStallTimeoutMs = backgroundStallTimeoutMs
         let skipPermissions = dangerouslySkipPermissions ?? false
         self.dangerouslySkipPermissions = skipPermissions
         self.logFilePath = logFilePath
@@ -753,6 +760,7 @@ public final class AgyDriver: RuntimeDriver {
             stopHookEnabled: wireStopHook,
             stopHookGraceSeconds: stopHookGraceSeconds,
             stopHookBusyTimeoutSeconds: stopHookBusyTimeoutSeconds,
+            backgroundStallTimeoutMs: driverConfig.backgroundStallTimeoutMs,
             onBeforeConnect: { server in
                 var env = capturedIsolatedEnv
                 if suppressPlanMode {
