@@ -2749,16 +2749,20 @@ struct ExternalRuntimeTests {
         await promptSession.close()
     }
 
-    @Test("agy's token usage keeps its cached and thinking tokens, on finished and cancelled prompts",
-          arguments: ["end_turn", "cancelled"])
-    func agyUsageFieldNames(stopReason: String) async throws {
+    @Test("agy's token usage keeps its cached and thinking tokens, on finished and cancelled prompts", arguments: [
+        // As `agy acp` 1.6.2 sends it: cached tokens beside the input.
+        ("end_turn", 2303, 17903),
+        ("cancelled", 2303, 17903),
+        // As ACP's draft schema has it: cached tokens within the input.
+        ("end_turn", 17878, 17903),
+    ])
+    func agyUsageFieldNames(stopReason: String, inputTokens: Int, totalTokens: Int) async throws {
         guard let python = Self.pythonPath else { return }
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("kwwk-agy-usage-\(UUID().uuidString.lowercased())", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
-        // The usage object as `agy acp` 1.6.2 sends it.
         let fakeAgy = try writeExecutableScript("""
         #!\(python)
         import json, sys
@@ -2772,8 +2776,8 @@ struct ExternalRuntimeTests {
                 result = {"sessionId": "agy-usage-1"}
             elif method == "session/prompt":
                 result = {"stopReason": "\(stopReason)", "usage": {
-                    "inputTokens": 2303, "outputTokens": 25, "cachedReadTokens": 15535,
-                    "cachedWriteTokens": 40, "thoughtTokens": 23, "totalTokens": 17903}}
+                    "inputTokens": \(inputTokens), "outputTokens": 25, "cachedReadTokens": 15535,
+                    "cachedWriteTokens": 40, "thoughtTokens": 23, "totalTokens": \(totalTokens)}}
             if "id" in msg:
                 print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
         """, name: "fake-agy-usage", in: tmp)

@@ -777,16 +777,30 @@ public final class ACPClient: Sendable {
         }
         var usage: Usage?
         if case .object(let u)? = result["usage"] {
-            let input = Self.jsonInt(u["inputTokens"] ?? u["input_tokens"] ?? u["input"]) ?? 0
+            var input = Self.jsonInt(u["inputTokens"] ?? u["input_tokens"] ?? u["input"]) ?? 0
             let output = Self.jsonInt(u["outputTokens"] ?? u["output_tokens"] ?? u["output"]) ?? 0
-            let cacheRead = Self.jsonInt(u["cacheReadTokens"] ?? u["cache_read_input_tokens"] ?? u["cacheRead"]) ?? 0
-            let cacheWrite = Self.jsonInt(u["cacheWriteTokens"] ?? u["cache_creation_input_tokens"] ?? u["cacheWrite"]) ?? 0
-            let total = Self.jsonInt(u["totalTokens"] ?? u["total_tokens"]) ?? (input + output)
+            let cacheRead = Self.jsonInt(
+                u["cachedReadTokens"] ?? u["cacheReadTokens"] ?? u["cache_read_input_tokens"] ?? u["cacheRead"]
+            ) ?? 0
+            let cacheWrite = Self.jsonInt(
+                u["cachedWriteTokens"] ?? u["cacheWriteTokens"] ?? u["cache_creation_input_tokens"] ?? u["cacheWrite"]
+            ) ?? 0
+            // Part of the output, not on top of it.
+            let reasoning = Self.jsonInt(u["thoughtTokens"]) ?? 0
+            let reportedTotal = Self.jsonInt(u["totalTokens"] ?? u["total_tokens"])
+            let total = reportedTotal ?? (input + output)
+            // ACP's draft schema counts cached tokens within the input, agy 1.6.2
+            // beside it. The total tells which; `Usage.input` never includes them.
+            let cached = cacheRead + cacheWrite
+            if reportedTotal == input + output, input >= cached {
+                input -= cached
+            }
             usage = Usage(
                 input: input,
                 output: output,
                 cacheRead: cacheRead,
                 cacheWrite: cacheWrite,
+                reasoning: reasoning,
                 totalTokens: total
             )
         }
