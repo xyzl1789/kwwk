@@ -3195,6 +3195,161 @@ struct ExternalRuntimeTests {
         #expect(fm.fileExists(atPath: hooksPath.path))
     }
 
+    /// `agy` keeps the prompt open while a background subagent works, and says
+    /// nothing over ACP until it is done. Its Stop hook tells the two apart:
+    /// `fullyIdle: false` when only background work is left, `true` when that
+    /// has ended and the conversation goes on.
+    @Test("A turn that waits for background work is not a stalled one")
+    func backgroundWorkIsNotAStall() async throws {
+        try await withBackgroundWork { session, text in
+            try await session.sendPrompt("WORKS_FOR_2500_MS")
+            #expect(text() == "RESULT")
+            // Once the background work has ended, silence is a stall again.
+            await #expect(throws: RuntimeError.stalled(timeoutMs: 1_000)) {
+                try await session.sendPrompt("SILENT_AFTERWARDS")
+            }
+        }
+    }
+
+    @Test("Background work that never ends is given up on at its own limit")
+    func backgroundWorkThatHangs() async throws {
+        try await withBackgroundWork(limitMs: 2_500) { session, _ in
+            await #expect(throws: RuntimeError.stalled(timeoutMs: 2_500)) {
+                try await session.sendPrompt("WORKS_FOR_60000_MS")
+            }
+        }
+    }
+
+    @Test("An agy that dies while background work runs ends the turn at once")
+    func backgroundWorkDies() async throws {
+        try await withBackgroundWork { session, _ in
+            let began = ContinuousClock.now
+            await #expect(throws: (any Error).self) {
+                try await session.sendPrompt("DIES_AFTER_2500_MS")
+            }
+            #expect(ContinuousClock.now - began < .seconds(20))
+        }
+    }
+
+    /// Both come after more silence than the short limit allows.
+    @Test("During background work a stop ends the turn as cancelled, and a new message is answered")
+    func backgroundWorkIsInterrupted() async throws {
+        try await withBackgroundWork { session, _ in
+            let ends = NIOLockedValueBox<[StopReason]>([])
+            let unsubscribe = session.subscribe { event in
+                if case .turnEnd(let info) = event { ends.withLockedValue { $0.append(info.stopReason) } }
+            }
+            defer { unsubscribe() }
+            let turn = Task { try await session.sendPrompt("WORKS_FOR_60000_MS") }
+            try await Task.sleep(for: .milliseconds(2_500))
+            await session.abort()
+            try await turn.value
+            #expect(ends.withLockedValue { $0 } == [.aborted])
+        }
+        try await withBackgroundWork { session, text in
+            let turn = Task { try await session.sendPrompt("WORKS_FOR_60000_MS") }
+            try await Task.sleep(for: .milliseconds(2_500))
+            try await session.steer("MESSAGE")
+            try await turn.value
+            #expect(text() == "ANSWER")
+        }
+    }
+
+    /// Runs `body` on a fake agy whose every prompt starts background work,
+    /// with a stall limit of one second.
+    private func withBackgroundWork(
+        limitMs: Int = 60_000,
+        _ body: (any RuntimeSession, _ text: @Sendable () -> String) async throws -> Void
+    ) async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("agy-background-work-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fakeAgy = try writeExecutableScript(Self.backgroundWorkScript, name: "fake-agy-background", in: tmp)
+        let session = try await AgyDriver(config: AgyDriverConfig(
+            binary: fakeAgy.path,
+            defaultStallTimeoutMs: 1_000,
+            maxStallRecoveries: 0,
+            wireStopHook: true,
+            materializeSkills: false,
+            backgroundStallTimeoutMs: limitMs
+        )).openSession(RuntimeSessionConfig(cwd: tmp.path, model: "gemini-4-neon-high"))
+        let text = NIOLockedValueBox("")
+        let unsubscribe = session.subscribe { event in
+            if case .textDelta(let delta) = event { text.withLockedValue { $0 += delta } }
+        }
+        defer { unsubscribe() }
+        do {
+            try await body(session) { text.withLockedValue { $0 } }
+        } catch {
+            await session.close()
+            throw error
+        }
+        await session.close()
+    }
+
+    private static let backgroundWorkScript = """
+    #!/usr/bin/env python3
+    import json, os, re, sys, threading, time, urllib.request
+
+    def send(obj):
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", **obj}) + "\\n")
+        sys.stdout.flush()
+
+    def say(text):
+        send({"method": "session/update", "params": {"update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
+
+    def stop_hook(fully_idle):
+        urllib.request.urlopen(urllib.request.Request(
+            os.environ["KWWK_AGY_STOP_CALLBACK_URL"],
+            data=json.dumps({"fullyIdle": fully_idle, "terminationReason": "NO_TOOL_CALL"}).encode("utf-8"),
+            headers={"Authorization": "Bearer " + os.environ["KWWK_AGY_STOP_CALLBACK_TOKEN"], "Content-Type": "application/json"},
+            method="POST",
+        ), timeout=5).read()
+
+    working = {}
+
+    def turn(mid, text):
+        stop_hook(False)
+        seconds = int((re.search(r"_(\\d+)_MS", text) or [0, 0])[1]) / 1000
+        if working[mid].wait(seconds):
+            return
+        if "DIES" in text:
+            os._exit(1)
+        stop_hook(True)
+        time.sleep(60 if "SILENT" in text else 0.4)
+        say("RESULT")
+        stop_hook(True)
+        send({"id": mid, "result": {"stopReason": "end_turn"}})
+
+    def end_all(reason):
+        for mid in list(working):
+            working.pop(mid).set()
+            send({"id": mid, "result": {"stopReason": reason}})
+
+    for line in sys.stdin:
+        msg = json.loads(line)
+        method, mid = msg.get("method"), msg.get("id")
+        if method == "initialize":
+            send({"id": mid, "result": {"protocolVersion": 1}})
+        elif method == "session/new":
+            send({"id": mid, "result": {"sessionId": "s1", "modelId": "gemini-4-neon-high"}})
+        elif method == "session/cancel":
+            time.sleep(0.3)
+            end_all("cancelled")
+        elif method == "session/prompt":
+            text = json.dumps(msg["params"]["prompt"])
+            if "MESSAGE" in text:
+                time.sleep(0.4)
+                say("ANSWER")
+                stop_hook(True)
+                end_all("end_turn")
+                send({"id": mid, "result": {"stopReason": "end_turn"}})
+                continue
+            working[mid] = threading.Event()
+            threading.Thread(target=turn, args=(mid, text), daemon=True).start()
+    """
+
     @Test("RuntimeToolBridge normalizes blank optional args, validates schema, and propagates task cancellation")
     func runtimeToolBridgeValidationAndCancellation() async throws {
         let receivedArgs = NIOLockedValueBox<JSONValue?>(nil)
